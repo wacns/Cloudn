@@ -1,0 +1,62 @@
+name: Publish verified Cloudn IPA
+
+on:
+  push:
+    branches: [localization/publish-verified]
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'wacns/Cloudn'
+    runs-on: ubuntu-latest
+    env:
+      TAG: v1.4.3-localization.3
+      DEVICE_RUN: '51861404199'
+      MAC_TEST_RUN: '51859484287'
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: v1.4.3-localization.3
+          fetch-depth: 0
+      - name: Verify the tagged commit and macOS test evidence
+        run: |
+          repo="$GITHUB_REPOSITORY"
+          device_sha=$(gh run view "$DEVICE_RUN" -R "$repo" --json headSha --jq .headSha)
+          test "$device_sha" = "$(git rev-parse HEAD)"
+          mac_test_sha=$(gh run view "$MAC_TEST_RUN" -R "$repo" --json headSha --jq .headSha)
+          git diff --exit-code "$mac_test_sha" HEAD -- Cloudn CloudnKit CloudnShare CloudnWidget Cloudn.xcodeproj Config
+          gh api "repos/$repo/actions/runs/$DEVICE_RUN/jobs" | jq -e '
+            [.jobs[] | select(.name == "ios") | .steps[] | select(.conclusion == "success") | .name]
+            | index("Build unsigned IPA") != null and index("Run actions/upload-artifact@v4") != null
+          '
+          gh api "repos/$repo/actions/runs/$MAC_TEST_RUN/jobs" | jq -e '
+            [.jobs[] | select(.name == "ios") | .steps[] | select(.conclusion == "success") | .name]
+            | index("Run bash scripts/test-core.sh") != null
+              and index("Compile simulator app") != null
+              and index("Check compiled simulator resources and launch") != null
+          '
+      - uses: actions/download-artifact@v4
+        with:
+          name: Cloudn-unsigned-ipa
+          github-token: ${{ github.token }}
+          run-id: '51861404199'
+          path: release
+      - name: Publish and verify downloads
+        run: |
+          (cd release && sha256sum -c SHA256SUMS.txt && mv Cloudn-unsigned.ipa Cloudn.ipa && sha256sum Cloudn.ipa > Cloudn.ipa.sha256)
+          python3 scripts/distribution.py verify release/Cloudn.ipa
+          python3 scripts/distribution.py source release/Cloudn.ipa --repository "$GITHUB_REPOSITORY" \
+            --tag "$TAG" --notes "docs/release-notes/$TAG.md" --output release/source.json
+          gh release create "$TAG" release/Cloudn.ipa release/Cloudn.ipa.sha256 release/source.json \
+            --verify-tag --latest --title "Cloudn 1.4.3 Localization 3" --notes-file "docs/release-notes/$TAG.md"
+          mkdir release/public
+          for asset in Cloudn.ipa Cloudn.ipa.sha256 source.json; do
+            curl --fail --location --retry 5 --retry-all-errors \
+              "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$asset" --output "release/public/$asset"
+          done
+          (cd release/public && sha256sum -c Cloudn.ipa.sha256)
+          cmp release/source.json release/public/source.json
